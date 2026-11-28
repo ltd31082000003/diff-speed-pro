@@ -103,6 +103,7 @@ function fastMyers(oldTokens, newTokens) {
         isDelete = 0;
       }
 
+      // Precomputed bounds to eliminate dual bounds check in tight snake loop
       const maxOld = oldLen < newLen + k ? oldLen - 1 : newLen - 1 + k;
       const kOffset = -k;
       while (oldPos < maxOld && oldTokens[oldPos + 1] === newTokens[oldPos + 1 + kOffset]) {
