@@ -1,0 +1,8 @@
+{
+  "name": "diff-speed-pro",
+  "version": "1.0.0",
+  "description": "High-performance drop-in replacement for makefun-diff 1.0.0",
+  "type": "module",
+  "main": "main.ts",
+  "license": "MIT"
+}
