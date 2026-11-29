@@ -8,27 +8,34 @@ const { memory, wasm_alloc, wasm_free, diff_patch_wasm } = wasmInstance.exports;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-// Scratch pointer slot (4 bytes) to receive output pointer
+// Preallocate 4 MiB scratch buffers once to avoid repeated allocations
+let cap = 4 * 1024 * 1024;
+let oldBufPtr = wasm_alloc(cap);
+let newBufPtr = wasm_alloc(cap);
 const outSlotPtr = wasm_alloc(4);
+
+function ensureCapacity(bytesNeeded) {
+  if (bytesNeeded > cap) {
+    wasm_free(oldBufPtr, cap);
+    wasm_free(newBufPtr, cap);
+    cap = bytesNeeded + 1024 * 1024;
+    oldBufPtr = wasm_alloc(cap);
+    newBufPtr = wasm_alloc(cap);
+  }
+}
 
 export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
   }
 
-  const oldBuf = encoder.encode(input.old);
-  const newBuf = encoder.encode(input.new);
+  const maxNeeded = Math.max(input.old.length, input.new.length) * 3 + 16;
+  ensureCapacity(maxNeeded);
 
-  const oldPtr = oldBuf.length > 0 ? wasm_alloc(oldBuf.length) : 0;
-  const newPtr = newBuf.length > 0 ? wasm_alloc(newBuf.length) : 0;
+  const oldLen = encoder.encodeInto(input.old, new Uint8Array(memory.buffer, oldBufPtr, cap)).written;
+  const newLen = encoder.encodeInto(input.new, new Uint8Array(memory.buffer, newBufPtr, cap)).written;
 
-  if (oldBuf.length > 0) new Uint8Array(memory.buffer, oldPtr, oldBuf.length).set(oldBuf);
-  if (newBuf.length > 0) new Uint8Array(memory.buffer, newPtr, newBuf.length).set(newBuf);
-
-  const outLen = diff_patch_wasm(oldPtr, oldBuf.length, newPtr, newBuf.length, outSlotPtr);
-
-  if (oldPtr !== 0) wasm_free(oldPtr, oldBuf.length);
-  if (newPtr !== 0) wasm_free(newPtr, newBuf.length);
+  const outLen = diff_patch_wasm(oldBufPtr, oldLen, newBufPtr, newLen, outSlotPtr);
 
   const view = new DataView(memory.buffer);
   const outPtr = view.getUint32(outSlotPtr, true);

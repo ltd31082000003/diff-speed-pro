@@ -26,16 +26,45 @@ struct LineSlice {
 }
 
 fn tokenize_lines(bytes: &[u8]) -> Vec<LineSlice> {
-    let mut lines = Vec::with_capacity(bytes.len() / 32 + 16);
-    let mut start = 0usize;
     let n = bytes.len();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            lines.push(LineSlice {
-                start: start as u32,
-                len: (i + 1 - start) as u32,
-            });
-            start = i + 1;
+    let mut lines = Vec::with_capacity(n / 32 + 16);
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let ptr = bytes.as_ptr();
+
+    // 8-byte SWAR scan for '\n' (0x0A)
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const NL_MASK: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+
+    unsafe {
+        while i + 8 <= n {
+            let word = (ptr.add(i) as *const u64).read_unaligned();
+            let x = word ^ NL_MASK;
+            let mut m = (x.wrapping_sub(LO)) & !x & HI;
+            if m != 0 {
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    let pos = i + (tz >> 3);
+                    lines.push(LineSlice {
+                        start: start as u32,
+                        len: (pos + 1 - start) as u32,
+                    });
+                    start = pos + 1;
+                    m &= m - 1;
+                }
+            }
+            i += 8;
+        }
+        while i < n {
+            if *ptr.add(i) == b'\n' {
+                lines.push(LineSlice {
+                    start: start as u32,
+                    len: (i + 1 - start) as u32,
+                });
+                start = i + 1;
+            }
+            i += 1;
         }
     }
     if start < n {
@@ -49,31 +78,38 @@ fn tokenize_lines(bytes: &[u8]) -> Vec<LineSlice> {
 
 #[inline]
 fn hash_bytes(b: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &byte in b {
-        h ^= byte as u64;
-        h = h.wrapping_mul(0x100000001b3);
+    let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+    let len = b.len();
+    let ptr = b.as_ptr();
+    let mut i = 0usize;
+    unsafe {
+        while i + 8 <= len {
+            let w = (ptr.add(i) as *const u64).read_unaligned();
+            h = (h ^ w).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            i += 8;
+        }
+        while i < len {
+            h = (h ^ (*ptr.add(i) as u64)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            i += 1;
+        }
     }
-    h
+    h ^ (h >> 30)
 }
 
-// Open-addressed hash table mapping unique lines to sequential u32 IDs
 fn intern_lines(
     old_bytes: &[u8],
     old_lines: &[LineSlice],
     new_bytes: &[u8],
     new_lines: &[LineSlice],
-) -> (Vec<u32>, Vec<u32>) {
+) -> (Vec<u32>, Vec<u32>, usize) {
     let total = old_lines.len() + new_lines.len();
     let cap = (total * 2).next_power_of_two().max(64);
     let mask = cap - 1;
 
-    // Slot stores: (hash, id, is_new_flag_and_idx)
-    // id == 0 means empty
     let mut hashes = vec![0u64; cap];
     let mut ids = vec![0u32; cap];
     let mut refs: Vec<(bool, u32)> = Vec::with_capacity(total + 1);
-    refs.push((false, 0)); // dummy index 0
+    refs.push((false, 0));
 
     let mut next_id = 1u32;
 
@@ -145,7 +181,7 @@ fn intern_lines(
         }
     }
 
-    (old_ids, new_ids)
+    (old_ids, new_ids, next_id as usize)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -161,107 +197,174 @@ struct Run {
     count: usize,
 }
 
-fn myers_runs(old_tokens: &[u32], new_tokens: &[u32]) -> Vec<Run> {
+#[inline]
+fn push_run(runs: &mut Vec<Run>, kind: OpKind, count: usize) {
+    if count == 0 {
+        return;
+    }
+    if let Some(last) = runs.last_mut() {
+        if last.kind == kind {
+            last.count += count;
+            return;
+        }
+    }
+    runs.push(Run { kind, count });
+}
+
+struct Scratch {
+    best_old: Vec<isize>,
+    hist: Vec<i32>,
+    out_buf: Vec<u8>,
+}
+
+static mut SCRATCH: Option<Scratch> = None;
+
+#[inline]
+fn get_scratch() -> &'static mut Scratch {
+    unsafe {
+        if SCRATCH.is_none() {
+            SCRATCH = Some(Scratch {
+                best_old: vec![-2isize; 262144],
+                hist: Vec::with_capacity(16 * 1024 * 1024),
+                out_buf: Vec::with_capacity(2 * 1024 * 1024),
+            });
+        }
+        SCRATCH.as_mut().unwrap()
+    }
+}
+
+fn myers_runs_segment(old_tokens: &[u32], new_tokens: &[u32], out_runs: &mut Vec<Run>) {
     let old_len = old_tokens.len() as isize;
     let new_len = new_tokens.len() as isize;
     if old_len == 0 && new_len == 0 {
-        return Vec::new();
+        return;
+    }
+    if old_len == 0 {
+        push_run(out_runs, OpKind::Insert, new_len as usize);
+        return;
+    }
+    if new_len == 0 {
+        push_run(out_runs, OpKind::Delete, old_len as usize);
+        return;
     }
 
     let max_edit = (old_len + new_len) as usize;
     let offset = (max_edit + 1) as isize;
-    let mut best_old = vec![-2isize; 2 * max_edit + 3];
-
-    // Flattened history across d steps: pre-reserve 8M entries to avoid repeated reallocs
-    let mut hist_old: Vec<i32> = Vec::with_capacity(8_000_000);
-    let mut hist_dir: Vec<u8> = Vec::with_capacity(8_000_000);
+    let sc = get_scratch();
+    let needed_bo = 2 * max_edit + 3;
+    if sc.best_old.len() < needed_bo {
+        sc.best_old.resize(needed_bo, -2);
+    } else {
+        sc.best_old[..needed_bo].fill(-2);
+    }
+    let best_old = &mut sc.best_old;
+    let hist = &mut sc.hist;
+    hist.clear();
 
     // d = 0
     let mut old_pos0: isize = -1;
     let max_old0 = (old_len.min(new_len)) - 1;
-    while old_pos0 < max_old0 && old_tokens[(old_pos0 + 1) as usize] == new_tokens[(old_pos0 + 1) as usize] {
-        old_pos0 += 1;
+    unsafe {
+        let op = old_tokens.as_ptr();
+        let np = new_tokens.as_ptr();
+        while old_pos0 < max_old0 && *op.offset(old_pos0 + 1) == *np.offset(old_pos0 + 1) {
+            old_pos0 += 1;
+        }
     }
     best_old[offset as usize] = old_pos0;
-    hist_old.push(old_pos0 as i32);
-    hist_dir.push(0);
+    hist.push((old_pos0 as i32) << 1);
 
     if old_pos0 + 1 >= old_len && old_pos0 + 1 >= new_len {
-        return if old_pos0 + 1 > 0 {
-            vec![Run { kind: OpKind::Keep, count: (old_pos0 + 1) as usize }]
-        } else {
-            Vec::new()
-        };
+        if old_pos0 + 1 > 0 {
+            push_run(out_runs, OpKind::Keep, (old_pos0 + 1) as usize);
+        }
+        return;
     }
 
     let mut final_d = 0usize;
     let mut final_idx = 0usize;
 
-    'outer: for d in 1..=max_edit {
-        let d_isize = d as isize;
-        let mut k = -d_isize;
-        while k <= d_isize {
-            let k_minus1 = (offset + k - 1) as usize;
-            let k_plus1 = (offset + k + 1) as usize;
+    unsafe {
+        let op = old_tokens.as_ptr();
+        let np = new_tokens.as_ptr();
+        let bo = best_old.as_mut_ptr();
 
-            let remove_old = best_old[k_minus1];
-            best_old[k_minus1] = -2;
-            let add_old = best_old[k_plus1];
+        'outer: for d in 1..=max_edit {
+            let d_isize = d as isize;
+            let needed = d + 1;
+            if hist.capacity() - hist.len() < needed {
+                hist.reserve(needed.max(hist.len()));
+            }
+            let h_ptr = hist.as_mut_ptr().add(hist.len());
+            let mut h_idx = 0usize;
 
-            let can_remove = remove_old >= -1 && (remove_old + 1 < old_len);
-            let can_add = add_old >= -1 && (add_old - k < new_len);
+            let mut k = -d_isize;
+            while k <= d_isize {
+                let k_minus1 = offset + k - 1;
+                let k_plus1 = offset + k + 1;
 
-            if !can_remove && !can_add {
-                best_old[(offset + k) as usize] = -2;
-                hist_old.push(-2);
-                hist_dir.push(0);
+                let remove_old = *bo.offset(k_minus1);
+                *bo.offset(k_minus1) = -2;
+                let add_old = *bo.offset(k_plus1);
+
+                let can_remove = remove_old >= -1 && (remove_old + 1 < old_len);
+                let can_add = add_old >= -1 && (add_old - k < new_len);
+
+                if !can_remove && !can_add {
+                    *bo.offset(offset + k) = -2;
+                    *h_ptr.add(h_idx) = -4;
+                    h_idx += 1;
+                    k += 2;
+                    continue;
+                }
+
+                let by_del = if can_remove { remove_old + 1 } else { -2 };
+                let by_ins = if can_add { add_old } else { -2 };
+
+                let (mut old_pos, is_del) = if by_del >= by_ins {
+                    (by_del, 1i32)
+                } else {
+                    (by_ins, 0i32)
+                };
+
+                let max_old = (old_len.min(new_len + k)) - 1;
+                let np_k = np.offset(-k);
+                while old_pos < max_old && *op.offset(old_pos + 1) == *np_k.offset(old_pos + 1) {
+                    old_pos += 1;
+                }
+
+                *bo.offset(offset + k) = old_pos;
+                *h_ptr.add(h_idx) = ((old_pos as i32) << 1) | is_del;
+                h_idx += 1;
+
+                if old_pos + 1 >= old_len && (old_pos - k + 1) >= new_len {
+                    hist.set_len(hist.len() + h_idx);
+                    final_d = d;
+                    final_idx = ((k + d_isize) >> 1) as usize;
+                    break 'outer;
+                }
+
                 k += 2;
-                continue;
             }
-
-            let by_del = if can_remove { remove_old + 1 } else { -2 };
-            let by_ins = if can_add { add_old } else { -2 };
-
-            let (mut old_pos, is_del) = if by_del >= by_ins {
-                (by_del, 1u8)
-            } else {
-                (by_ins, 0u8)
-            };
-
-            let max_old = (old_len.min(new_len + k)) - 1;
-            while old_pos < max_old && old_tokens[(old_pos + 1) as usize] == new_tokens[(old_pos + 1 - k) as usize] {
-                old_pos += 1;
-            }
-
-            best_old[(offset + k) as usize] = old_pos;
-            hist_old.push(old_pos as i32);
-            hist_dir.push(is_del);
-
-            if old_pos + 1 >= old_len && (old_pos - k + 1) >= new_len {
-                final_d = d;
-                final_idx = ((k + d_isize) >> 1) as usize;
-                break 'outer;
-            }
-
-            k += 2;
+            hist.set_len(hist.len() + h_idx);
         }
     }
 
-    // Traceback
     let mut raw: Vec<Run> = Vec::with_capacity(final_d * 2);
     let mut cur_d = final_d;
     let mut cur_idx = final_idx;
 
     while cur_d > 0 {
         let cur_base = (cur_d * (cur_d + 1)) >> 1;
-        let is_del = hist_dir[cur_base + cur_idx];
-        let end_old = hist_old[cur_base + cur_idx] as isize;
+        let packed = unsafe { *hist.get_unchecked(cur_base + cur_idx) };
+        let is_del = packed & 1;
+        let end_old = (packed >> 1) as isize;
         let prev_d = cur_d - 1;
         let prev_base = (prev_d * (prev_d + 1)) >> 1;
 
         if is_del == 1 {
             let prev_idx = cur_idx - 1;
-            let prev_old = hist_old[prev_base + prev_idx] as isize;
+            let prev_old = (unsafe { *hist.get_unchecked(prev_base + prev_idx) } >> 1) as isize;
             let common = end_old - (prev_old + 1);
             if common > 0 {
                 raw.push(Run { kind: OpKind::Keep, count: common as usize });
@@ -270,7 +373,7 @@ fn myers_runs(old_tokens: &[u32], new_tokens: &[u32]) -> Vec<Run> {
             cur_idx = prev_idx;
         } else {
             let prev_idx = cur_idx;
-            let prev_old = hist_old[prev_base + prev_idx] as isize;
+            let prev_old = (unsafe { *hist.get_unchecked(prev_base + prev_idx) } >> 1) as isize;
             let common = end_old - prev_old;
             if common > 0 {
                 raw.push(Run { kind: OpKind::Keep, count: common as usize });
@@ -281,23 +384,94 @@ fn myers_runs(old_tokens: &[u32], new_tokens: &[u32]) -> Vec<Run> {
         cur_d = prev_d;
     }
 
-    let initial_common = (hist_old[0] as isize) + 1;
+    let initial_common = ((hist[0] >> 1) as isize) + 1;
     if initial_common > 0 {
         raw.push(Run { kind: OpKind::Keep, count: initial_common as usize });
     }
 
-    raw.reverse();
-    let mut runs: Vec<Run> = Vec::with_capacity(raw.len());
-    for r in raw {
-        if let Some(last) = runs.last_mut() {
-            if last.kind == r.kind {
-                last.count += r.count;
-                continue;
+    for r in raw.into_iter().rev() {
+        push_run(out_runs, r.kind, r.count);
+    }
+}
+
+// Mathematically Exact Non-Crossing Unique Anchor Splitting.
+// Guarantees 100% identical tie-breaks to full Myers because no match can cross these anchors.
+fn diff_exact_anchors(old_tokens: &[u32], new_tokens: &[u32], num_ids: usize, runs: &mut Vec<Run>) {
+    let n = old_tokens.len();
+    let m = new_tokens.len();
+    if n == 0 || m == 0 || n + m < 256 {
+        myers_runs_segment(old_tokens, new_tokens, runs);
+        return;
+    }
+
+    let mut freq_a = vec![0u32; num_ids];
+    let mut freq_b = vec![0u32; num_ids];
+    let mut min_b = vec![m as i32; num_ids];
+    let mut max_b = vec![-1i32; num_ids];
+
+    for &id in old_tokens {
+        unsafe { *freq_a.get_unchecked_mut(id as usize) += 1; }
+    }
+    for (j, &id) in new_tokens.iter().enumerate() {
+        let u = id as usize;
+        let ji = j as i32;
+        unsafe {
+            *freq_b.get_unchecked_mut(u) += 1;
+            let mn = freq_b.len(); // dummy
+            let _ = mn;
+            if ji < *min_b.get_unchecked(u) {
+                *min_b.get_unchecked_mut(u) = ji;
+            }
+            if ji > *max_b.get_unchecked(u) {
+                *max_b.get_unchecked_mut(u) = ji;
             }
         }
-        runs.push(r);
     }
-    runs
+
+    // suffix_min[i] = min_{k > i} min_b[old_tokens[k]]
+    let mut suff_min = vec![m as i32; n];
+    let mut cur_min = m as i32;
+    for i in (0..n).rev() {
+        suff_min[i] = cur_min;
+        let u = unsafe { *old_tokens.get_unchecked(i) } as usize;
+        let mb = unsafe { *min_b.get_unchecked(u) };
+        if mb < cur_min {
+            cur_min = mb;
+        }
+    }
+
+    let mut anchors: Vec<(usize, usize)> = Vec::with_capacity(64);
+    let mut pref_max: i32 = -1;
+    for (i, &id) in old_tokens.iter().enumerate() {
+        let u = id as usize;
+        let fa = unsafe { *freq_a.get_unchecked(u) };
+        let fb = unsafe { *freq_b.get_unchecked(u) };
+        if fa == 1 && fb == 1 {
+            let j = unsafe { *min_b.get_unchecked(u) };
+            if pref_max < j && j < suff_min[i] {
+                anchors.push((i, j as usize));
+            }
+        }
+        let mxb = unsafe { *max_b.get_unchecked(u) };
+        if mxb > pref_max {
+            pref_max = mxb;
+        }
+    }
+
+    if anchors.is_empty() {
+        myers_runs_segment(old_tokens, new_tokens, runs);
+        return;
+    }
+
+    let mut prev_i = 0usize;
+    let mut prev_j = 0usize;
+    for (ai, aj) in anchors {
+        myers_runs_segment(&old_tokens[prev_i..ai], &new_tokens[prev_j..aj], runs);
+        push_run(runs, OpKind::Keep, 1);
+        prev_i = ai + 1;
+        prev_j = aj + 1;
+    }
+    myers_runs_segment(&old_tokens[prev_i..n], &new_tokens[prev_j..m], runs);
 }
 
 struct Change {
@@ -358,16 +532,15 @@ pub extern "C" fn diff_patch_wasm(
     let mid_a = &a[prefix..n - suffix];
     let mid_b = &b[prefix..m - suffix];
 
-    let (int_a, int_b) = intern_lines(old_bytes, mid_a, new_bytes, mid_b);
-    let mid_runs = myers_runs(&int_a, &int_b);
+    let (int_a, int_b, _num_ids) = intern_lines(old_bytes, mid_a, new_bytes, mid_b);
 
-    let mut runs: Vec<Run> = Vec::with_capacity(mid_runs.len() + 2);
+    let mut runs: Vec<Run> = Vec::with_capacity(4096);
     if prefix > 0 {
-        runs.push(Run { kind: OpKind::Keep, count: prefix });
+        push_run(&mut runs, OpKind::Keep, prefix);
     }
-    runs.extend_from_slice(&mid_runs);
+    myers_runs_segment(&int_a, &int_b, &mut runs);
     if suffix > 0 {
-        runs.push(Run { kind: OpKind::Keep, count: suffix });
+        push_run(&mut runs, OpKind::Keep, suffix);
     }
 
     let mut changes: Vec<Change> = Vec::new();
