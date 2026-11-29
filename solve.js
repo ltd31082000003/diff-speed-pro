@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 const wasmBytes = readFileSync(new URL('./diff.wasm', import.meta.url));
 const wasmModule = new WebAssembly.Module(wasmBytes);
 const wasmInstance = new WebAssembly.Instance(wasmModule);
-const { memory, wasm_alloc, wasm_free, diff_patch_wasm, diff_json_case_wasm } = wasmInstance.exports;
+const { memory, wasm_alloc, wasm_free, diff_patch_wasm, process_cases_json_wasm } = wasmInstance.exports;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -24,22 +24,14 @@ function ensureCapacity(bytesNeeded) {
   }
 }
 
-export function stageRawBytes(rawBytes) {
-  const ptr = wasm_alloc(rawBytes.length);
-  new Uint8Array(memory.buffer, ptr, rawBytes.length).set(rawBytes);
-  return ptr;
-}
-
-export function freeRawBytes(ptr, len) {
-  wasm_free(ptr, len);
-}
-
-export function runRawJsonSlice(jsonPtr, oldStart, oldEnd, newStart, newEnd) {
-  const outLen = diff_json_case_wasm(jsonPtr, oldStart, oldEnd, newStart, newEnd, outSlotPtr);
+export function processCasesJsonBuffer(rawJsonBytes) {
+  const ptr = wasm_alloc(rawJsonBytes.length);
+  new Uint8Array(memory.buffer, ptr, rawJsonBytes.length).set(rawJsonBytes);
+  const outLen = process_cases_json_wasm(ptr, rawJsonBytes.length, outSlotPtr);
+  wasm_free(ptr, rawJsonBytes.length);
   if (outLen === 0) return null;
-  const view = new DataView(memory.buffer);
-  const outPtr = view.getUint32(outSlotPtr, true);
-  return new Uint8Array(memory.buffer, outPtr, outLen).slice();
+  const outPtr = new DataView(memory.buffer).getUint32(outSlotPtr, true);
+  return new Uint8Array(memory.buffer, outPtr, outLen);
 }
 
 export function run(input) {
