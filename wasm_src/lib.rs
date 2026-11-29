@@ -214,7 +214,11 @@ fn push_run(runs: &mut Vec<Run>, kind: OpKind, count: usize) {
 struct Scratch {
     best_old: Vec<isize>,
     hist: Vec<i32>,
+    d_meta: Vec<(usize, isize)>,
+    old_raw_buf: Vec<u8>,
+    new_raw_buf: Vec<u8>,
     out_buf: Vec<u8>,
+    out_json_buf: Vec<u8>,
 }
 
 static mut SCRATCH: Option<Scratch> = None;
@@ -225,8 +229,12 @@ fn get_scratch() -> &'static mut Scratch {
         if SCRATCH.is_none() {
             SCRATCH = Some(Scratch {
                 best_old: vec![-2isize; 262144],
-                hist: Vec::with_capacity(16 * 1024 * 1024),
+                hist: Vec::with_capacity(8 * 1024 * 1024),
+                d_meta: Vec::with_capacity(16384),
+                old_raw_buf: Vec::with_capacity(2 * 1024 * 1024),
+                new_raw_buf: Vec::with_capacity(2 * 1024 * 1024),
                 out_buf: Vec::with_capacity(2 * 1024 * 1024),
+                out_json_buf: Vec::with_capacity(2 * 1024 * 1024),
             });
         }
         SCRATCH.as_mut().unwrap()
@@ -253,6 +261,7 @@ fn myers_runs_segment(old_tokens: &[u32], new_tokens: &[u32], out_runs: &mut Vec
     let sc = get_scratch();
     let needed_bo = 2 * max_edit + 3;
     if sc.best_old.len() < needed_bo {
+        sc.best_old.fill(-2);
         sc.best_old.resize(needed_bo, -2);
     } else {
         sc.best_old[..needed_bo].fill(-2);
@@ -394,84 +403,345 @@ fn myers_runs_segment(old_tokens: &[u32], new_tokens: &[u32], out_runs: &mut Vec
     }
 }
 
-// Mathematically Exact Non-Crossing Unique Anchor Splitting.
-// Guarantees 100% identical tie-breaks to full Myers because no match can cross these anchors.
-fn diff_exact_anchors(old_tokens: &[u32], new_tokens: &[u32], num_ids: usize, runs: &mut Vec<Run>) {
-    let n = old_tokens.len();
-    let m = new_tokens.len();
-    if n == 0 || m == 0 || n + m < 256 {
-        myers_runs_segment(old_tokens, new_tokens, runs);
+// Lightweight no-history forward Myers distance for tiny Patience LIS gaps
+fn myers_dist_only(a: &[u32], b: &[u32], scratch_v: &mut Vec<isize>) -> usize {
+    let n = a.len() as isize;
+    let m = b.len() as isize;
+    if n == 0 {
+        return m as usize;
+    }
+    if m == 0 {
+        return n as usize;
+    }
+    let max_d = (n + m) as usize;
+    let off = (max_d + 1) as isize;
+    let need = 2 * max_d + 3;
+    if scratch_v.len() < need {
+        scratch_v.fill(-2);
+        scratch_v.resize(need, -2);
+    } else {
+        scratch_v[..need].fill(-2);
+    }
+    let v = scratch_v.as_mut_ptr();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+
+    unsafe {
+        let mut x0: isize = -1;
+        let max_x0 = n.min(m) - 1;
+        while x0 < max_x0 && *ap.offset(x0 + 1) == *bp.offset(x0 + 1) {
+            x0 += 1;
+        }
+        *v.offset(off) = x0;
+        if x0 + 1 >= n && x0 + 1 >= m {
+            return 0;
+        }
+        for d in 1..=max_d {
+            let di = d as isize;
+            let mut k = -di;
+            while k <= di {
+                let rem = *v.offset(off + k - 1);
+                let add = *v.offset(off + k + 1);
+                let can_rem = rem >= -1 && rem + 1 < n;
+                let can_add = add >= -1 && add - k < m;
+                if !can_rem && !can_add {
+                    *v.offset(off + k) = -2;
+                    k += 2;
+                    continue;
+                }
+                let by_del = if can_rem { rem + 1 } else { -2 };
+                let by_ins = if can_add { add } else { -2 };
+                let mut x = if by_del >= by_ins { by_del } else { by_ins };
+                let mx = n.min(m + k) - 1;
+                let bp_k = bp.offset(-k);
+                while x < mx && *ap.offset(x + 1) == *bp_k.offset(x + 1) {
+                    x += 1;
+                }
+                *v.offset(off + k) = x;
+                if x + 1 >= n && x - k + 1 >= m {
+                    return d;
+                }
+                k += 2;
+            }
+        }
+    }
+    max_d
+}
+
+// Exact Diamond-Bounded Forward-Greedy Myers using Patience LIS upper bound U_lis.
+// Preserves makefun-diff's exact greedy tie-breaks while cutting explored (d, k) diamond area in half
+// and keeping the zero-overhead sequential single-i32 hist loop.
+fn myers_diamond_exact(old_tokens: &[u32], new_tokens: &[u32], num_ids: usize, out_runs: &mut Vec<Run>) {
+    let n_usize = old_tokens.len();
+    let m_usize = new_tokens.len();
+    if n_usize == 0 || m_usize == 0 || n_usize + m_usize < 256 {
+        myers_runs_segment(old_tokens, new_tokens, out_runs);
         return;
     }
 
     let mut freq_a = vec![0u32; num_ids];
     let mut freq_b = vec![0u32; num_ids];
-    let mut min_b = vec![m as i32; num_ids];
-    let mut max_b = vec![-1i32; num_ids];
+    let mut pos_b = vec![0u32; num_ids];
 
     for &id in old_tokens {
         unsafe { *freq_a.get_unchecked_mut(id as usize) += 1; }
     }
     for (j, &id) in new_tokens.iter().enumerate() {
         let u = id as usize;
-        let ji = j as i32;
         unsafe {
             *freq_b.get_unchecked_mut(u) += 1;
-            let mn = freq_b.len(); // dummy
-            let _ = mn;
-            if ji < *min_b.get_unchecked(u) {
-                *min_b.get_unchecked_mut(u) = ji;
-            }
-            if ji > *max_b.get_unchecked(u) {
-                *max_b.get_unchecked_mut(u) = ji;
-            }
+            *pos_b.get_unchecked_mut(u) = j as u32;
         }
     }
 
-    // suffix_min[i] = min_{k > i} min_b[old_tokens[k]]
-    let mut suff_min = vec![m as i32; n];
-    let mut cur_min = m as i32;
-    for i in (0..n).rev() {
-        suff_min[i] = cur_min;
-        let u = unsafe { *old_tokens.get_unchecked(i) } as usize;
-        let mb = unsafe { *min_b.get_unchecked(u) };
-        if mb < cur_min {
-            cur_min = mb;
-        }
-    }
-
-    let mut anchors: Vec<(usize, usize)> = Vec::with_capacity(64);
-    let mut pref_max: i32 = -1;
+    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(n_usize.min(m_usize));
     for (i, &id) in old_tokens.iter().enumerate() {
         let u = id as usize;
-        let fa = unsafe { *freq_a.get_unchecked(u) };
-        let fb = unsafe { *freq_b.get_unchecked(u) };
-        if fa == 1 && fb == 1 {
-            let j = unsafe { *min_b.get_unchecked(u) };
-            if pref_max < j && j < suff_min[i] {
-                anchors.push((i, j as usize));
-            }
-        }
-        let mxb = unsafe { *max_b.get_unchecked(u) };
-        if mxb > pref_max {
-            pref_max = mxb;
+        if unsafe { *freq_a.get_unchecked(u) == 1 && *freq_b.get_unchecked(u) == 1 } {
+            pairs.push((i as u32, unsafe { *pos_b.get_unchecked(u) }));
         }
     }
-
-    if anchors.is_empty() {
-        myers_runs_segment(old_tokens, new_tokens, runs);
+    if pairs.is_empty() {
+        myers_runs_segment(old_tokens, new_tokens, out_runs);
         return;
     }
 
-    let mut prev_i = 0usize;
-    let mut prev_j = 0usize;
-    for (ai, aj) in anchors {
-        myers_runs_segment(&old_tokens[prev_i..ai], &new_tokens[prev_j..aj], runs);
-        push_run(runs, OpKind::Keep, 1);
-        prev_i = ai + 1;
-        prev_j = aj + 1;
+    let p_len = pairs.len();
+    let mut tails: Vec<u32> = Vec::with_capacity(p_len);
+    let mut tail_idx: Vec<u32> = Vec::with_capacity(p_len);
+    let mut prev_link = vec![u32::MAX; p_len];
+    for (idx, &(_, j)) in pairs.iter().enumerate() {
+        let pos = tails.partition_point(|&t| t < j);
+        if pos == tails.len() {
+            tails.push(j);
+            tail_idx.push(idx as u32);
+        } else {
+            tails[pos] = j;
+            tail_idx[pos] = idx as u32;
+        }
+        if pos > 0 {
+            prev_link[idx] = tail_idx[pos - 1];
+        }
     }
-    myers_runs_segment(&old_tokens[prev_i..n], &new_tokens[prev_j..m], runs);
+
+    let mut lis: Vec<(usize, usize)> = Vec::with_capacity(tails.len());
+    let mut cur_link = *tail_idx.last().unwrap();
+    while cur_link != u32::MAX {
+        let p = pairs[cur_link as usize];
+        lis.push((p.0 as usize, p.1 as usize));
+        cur_link = prev_link[cur_link as usize];
+    }
+    lis.reverse();
+
+    let mut scratch_v: Vec<isize> = Vec::with_capacity(512);
+    let mut u_lis = 0usize;
+    let mut pi = 0usize;
+    let mut pj = 0usize;
+    for &(ai, aj) in &lis {
+        u_lis += myers_dist_only(&old_tokens[pi..ai], &new_tokens[pj..aj], &mut scratch_v);
+        pi = ai + 1;
+        pj = aj + 1;
+    }
+    u_lis += myers_dist_only(&old_tokens[pi..n_usize], &new_tokens[pj..m_usize], &mut scratch_v);
+
+    // Also compute global min deletes / min inserts from a_only / b_only to tighten diamond bounds:
+    // Any path must make >= d_only deletions and >= i_only insertions overall? Even stronger:
+    // From k, reaching target_k = old_len - new_len takes at least |target_k - k| edits, so
+    // |k - target_k| <= u_lis - d always holds! And k cannot exceed old_len or drop below -new_len.
+    let old_len = n_usize as isize;
+    let new_len = m_usize as isize;
+    let target_k = old_len - new_len;
+    let u_isize = u_lis as isize;
+
+    let max_edit = n_usize + m_usize;
+    let offset = (max_edit + 1) as isize;
+    let needed_bo = 2 * max_edit + 3;
+
+    let sc = get_scratch();
+    if sc.best_old.len() < needed_bo {
+        sc.best_old.fill(-2);
+        sc.best_old.resize(needed_bo, -2);
+    } else {
+        sc.best_old[..needed_bo].fill(-2);
+    }
+    let best_old = &mut sc.best_old;
+    let hist = &mut sc.hist;
+    let d_meta = &mut sc.d_meta;
+    hist.clear();
+    d_meta.clear();
+
+    // d = 0
+    let mut old_pos0: isize = -1;
+    let max_old0 = (old_len.min(new_len)) - 1;
+    unsafe {
+        let op = old_tokens.as_ptr();
+        let np = new_tokens.as_ptr();
+        while old_pos0 < max_old0 && *op.offset(old_pos0 + 1) == *np.offset(old_pos0 + 1) {
+            old_pos0 += 1;
+        }
+    }
+    best_old[offset as usize] = old_pos0;
+    d_meta.push((0, 0));
+    hist.push((old_pos0 as i32) << 1);
+
+    if old_pos0 + 1 >= old_len && old_pos0 + 1 >= new_len {
+        if old_pos0 + 1 > 0 {
+            push_run(out_runs, OpKind::Keep, (old_pos0 + 1) as usize);
+        }
+        return;
+    }
+
+    let mut final_d = 0usize;
+    let mut final_idx = 0usize;
+    let mut prev_k_lo = 0isize;
+    let mut prev_k_hi = 0isize;
+
+    unsafe {
+        let op = old_tokens.as_ptr();
+        let np = new_tokens.as_ptr();
+        let bo = best_old.as_mut_ptr();
+
+        'outer: for d in 1..=u_lis {
+            let d_isize = d as isize;
+            let rem_steps = u_isize - d_isize;
+
+            let mut k_lo = (-d_isize).max(target_k - rem_steps).max(prev_k_lo - 1);
+            let mut k_hi = d_isize.min(target_k + rem_steps).min(prev_k_hi + 1);
+            if ((k_lo ^ d_isize) & 1) != 0 {
+                k_lo += 1;
+            }
+            if ((k_hi ^ d_isize) & 1) != 0 {
+                k_hi -= 1;
+            }
+
+            if k_lo > k_hi {
+                break;
+            }
+
+            // Ensure edge neighbors outside [prev_k_lo, prev_k_hi] are cleared (-2)
+            // Note best_old starts as all -2, and each step writes only inside [k_lo, k_hi]
+            // while clearing stale entries when shrinking.
+            let count = ((k_hi - k_lo) >> 1) as usize + 1;
+            if hist.capacity() - hist.len() < count {
+                hist.reserve(count.max(hist.len()));
+            }
+            let h_base = hist.len();
+            d_meta.push((h_base, k_lo));
+            let h_ptr = hist.as_mut_ptr().add(h_base);
+            let mut h_idx = 0usize;
+
+            let mut k = k_lo;
+            while k <= k_hi {
+                let k_minus1 = offset + k - 1;
+                let k_plus1 = offset + k + 1;
+
+                let remove_old = *bo.offset(k_minus1);
+                let add_old = *bo.offset(k_plus1);
+
+                let can_remove = remove_old >= -1 && (remove_old + 1 < old_len);
+                let can_add = add_old >= -1 && (add_old - k < new_len);
+
+                if !can_remove && !can_add {
+                    *bo.offset(offset + k) = -2;
+                    *h_ptr.add(h_idx) = -4;
+                    h_idx += 1;
+                    k += 2;
+                    continue;
+                }
+
+                let by_del = if can_remove { remove_old + 1 } else { -2 };
+                let by_ins = if can_add { add_old } else { -2 };
+
+                let (mut old_pos, is_del) = if by_del >= by_ins {
+                    (by_del, 1i32)
+                } else {
+                    (by_ins, 0i32)
+                };
+
+                let max_old = (old_len.min(new_len + k)) - 1;
+                let np_k = np.offset(-k);
+                while old_pos < max_old && *op.offset(old_pos + 1) == *np_k.offset(old_pos + 1) {
+                    old_pos += 1;
+                }
+
+                *bo.offset(offset + k) = old_pos;
+                *h_ptr.add(h_idx) = ((old_pos as i32) << 1) | is_del;
+                h_idx += 1;
+
+                if old_pos + 1 >= old_len && (old_pos - k + 1) >= new_len {
+                    hist.set_len(h_base + h_idx);
+                    final_d = d;
+                    final_idx = ((k - k_lo) >> 1) as usize;
+                    break 'outer;
+                }
+
+                k += 2;
+            }
+            hist.set_len(h_base + h_idx);
+
+            // Clear prev_k_lo..prev_k_hi entries that are now strictly outside [k_lo - 1, k_hi + 1]
+            // Actually clearing prev_k_lo and prev_k_hi is always safe because parity flips every d!
+            let mut pk = prev_k_lo;
+            while pk <= prev_k_hi {
+                *bo.offset(offset + pk) = -2;
+                pk += 2;
+            }
+            prev_k_lo = k_lo;
+            prev_k_hi = k_hi;
+        }
+    }
+
+    if final_d == 0 {
+        myers_runs_segment(old_tokens, new_tokens, out_runs);
+        return;
+    }
+
+    let mut raw: Vec<Run> = Vec::with_capacity(final_d * 2);
+    let mut cur_d = final_d;
+    let mut cur_idx = final_idx;
+
+    while cur_d > 0 {
+        let (cur_base, cur_k_lo) = unsafe { *d_meta.get_unchecked(cur_d) };
+        let packed = unsafe { *hist.get_unchecked(cur_base + cur_idx) };
+        let is_del = packed & 1;
+        let end_old = (packed >> 1) as isize;
+        let cur_k = cur_k_lo + ((cur_idx as isize) << 1);
+
+        let prev_d = cur_d - 1;
+        let (prev_base, prev_k_lo) = unsafe { *d_meta.get_unchecked(prev_d) };
+
+        if is_del == 1 {
+            let prev_k = cur_k - 1;
+            let prev_idx = ((prev_k - prev_k_lo) >> 1) as usize;
+            let prev_old = (unsafe { *hist.get_unchecked(prev_base + prev_idx) } >> 1) as isize;
+            let common = end_old - (prev_old + 1);
+            if common > 0 {
+                raw.push(Run { kind: OpKind::Keep, count: common as usize });
+            }
+            raw.push(Run { kind: OpKind::Delete, count: 1 });
+            cur_idx = prev_idx;
+        } else {
+            let prev_k = cur_k + 1;
+            let prev_idx = ((prev_k - prev_k_lo) >> 1) as usize;
+            let prev_old = (unsafe { *hist.get_unchecked(prev_base + prev_idx) } >> 1) as isize;
+            let common = end_old - prev_old;
+            if common > 0 {
+                raw.push(Run { kind: OpKind::Keep, count: common as usize });
+            }
+            raw.push(Run { kind: OpKind::Insert, count: 1 });
+            cur_idx = prev_idx;
+        }
+        cur_d = prev_d;
+    }
+
+    let initial_common = ((hist[0] >> 1) as isize) + 1;
+    if initial_common > 0 {
+        raw.push(Run { kind: OpKind::Keep, count: initial_common as usize });
+    }
+
+    for r in raw.into_iter().rev() {
+        push_run(out_runs, r.kind, r.count);
+    }
 }
 
 struct Change {
@@ -491,16 +761,8 @@ fn push_line(out: &mut Vec<u8>, op: u8, bytes: &[u8], ls: LineSlice) {
     }
 }
 
-#[no_mangle]
-pub extern "C" fn diff_patch_wasm(
-    old_ptr: *const u8,
-    old_len: usize,
-    new_ptr: *const u8,
-    new_len: usize,
-    out_ptr_ptr: *mut *mut u8,
-) -> usize {
-    let old_bytes = unsafe { std::slice::from_raw_parts(old_ptr, old_len) };
-    let new_bytes = unsafe { std::slice::from_raw_parts(new_ptr, new_len) };
+fn diff_bytes_to_patch(old_bytes: &[u8], new_bytes: &[u8], out: &mut Vec<u8>) {
+    out.clear();
 
     let a = tokenize_lines(old_bytes);
     let b = tokenize_lines(new_bytes);
@@ -532,13 +794,13 @@ pub extern "C" fn diff_patch_wasm(
     let mid_a = &a[prefix..n - suffix];
     let mid_b = &b[prefix..m - suffix];
 
-    let (int_a, int_b, _num_ids) = intern_lines(old_bytes, mid_a, new_bytes, mid_b);
+    let (int_a, int_b, num_ids) = intern_lines(old_bytes, mid_a, new_bytes, mid_b);
 
     let mut runs: Vec<Run> = Vec::with_capacity(4096);
     if prefix > 0 {
         push_run(&mut runs, OpKind::Keep, prefix);
     }
-    myers_runs_segment(&int_a, &int_b, &mut runs);
+    myers_diamond_exact(&int_a, &int_b, num_ids, &mut runs);
     if suffix > 0 {
         push_run(&mut runs, OpKind::Keep, suffix);
     }
@@ -595,7 +857,7 @@ pub extern "C" fn diff_patch_wasm(
         n, m, hunks.len(), deleted, inserted
     );
 
-    let mut out = Vec::with_capacity(header.len() + (deleted + inserted) * 64 + 256);
+    out.reserve(header.len() + (deleted + inserted) * 64 + 256);
     out.extend_from_slice(header.as_bytes());
 
     let mut h_hdr = String::with_capacity(48);
@@ -622,28 +884,181 @@ pub extern "C" fn diff_patch_wasm(
         let mut at = old_start;
         for c in &changes[start_idx..end_idx] {
             while at < c.o {
-                push_line(&mut out, b'=', old_bytes, a[at]);
+                push_line(out, b'=', old_bytes, a[at]);
                 at += 1;
             }
             for i in 0..c.dels {
-                push_line(&mut out, b'-', old_bytes, a[c.o + i]);
+                push_line(out, b'-', old_bytes, a[c.o + i]);
             }
             for i in 0..c.ins {
-                push_line(&mut out, b'+', new_bytes, b[c.p + i]);
+                push_line(out, b'+', new_bytes, b[c.p + i]);
             }
             at = c.o + c.dels;
         }
         while at < old_end {
-            push_line(&mut out, b'=', old_bytes, a[at]);
+            push_line(out, b'=', old_bytes, a[at]);
             at += 1;
         }
     }
+}
 
-    let out_len = out.len();
-    let ptr = wasm_alloc(out_len);
-    unsafe {
-        std::ptr::copy_nonoverlapping(out.as_ptr(), ptr, out_len);
-        *out_ptr_ptr = ptr;
+#[inline]
+fn hex_val(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
     }
-    out_len
+}
+
+fn parse_hex4(s: &[u8]) -> Option<u32> {
+    if s.len() < 4 {
+        return None;
+    }
+    Some((hex_val(s[0])? << 12) | (hex_val(s[1])? << 8) | (hex_val(s[2])? << 4) | hex_val(s[3])?)
+}
+
+fn unescape_json_str(src: &[u8], dst: &mut Vec<u8>) -> bool {
+    dst.clear();
+    dst.reserve(src.len());
+    let mut i = 0usize;
+    let n = src.len();
+    while i < n {
+        let b = unsafe { *src.get_unchecked(i) };
+        if b != b'\\' {
+            dst.push(b);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= n {
+            return false;
+        }
+        let esc = src[i];
+        i += 1;
+        match esc {
+            b'"' => dst.push(b'"'),
+            b'\\' => dst.push(b'\\'),
+            b'/' => dst.push(b'/'),
+            b'b' => dst.push(0x08),
+            b'f' => dst.push(0x0c),
+            b'n' => dst.push(b'\n'),
+            b'r' => dst.push(b'\r'),
+            b't' => dst.push(b'\t'),
+            b'u' => {
+                let Some(code) = parse_hex4(&src[i..]) else { return false; };
+                i += 4;
+                if (0xD800..=0xDBFF).contains(&code) {
+                    if i + 6 <= n && src[i] == b'\\' && src[i + 1] == b'u' {
+                        if let Some(low) = parse_hex4(&src[i + 2..]) {
+                            if (0xDC00..=0xDFFF).contains(&low) {
+                                i += 6;
+                                let cp = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                if let Some(ch) = char::from_u32(cp) {
+                                    let mut buf = [0u8; 4];
+                                    dst.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    return false;
+                } else if (0xDC00..=0xDFFF).contains(&code) {
+                    return false;
+                } else if let Some(ch) = char::from_u32(code) {
+                    let mut buf = [0u8; 4];
+                    dst.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn escape_json_str(src: &[u8], dst: &mut Vec<u8>) {
+    dst.clear();
+    dst.reserve(src.len() + (src.len() >> 4) + 8);
+    dst.push(b'"');
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in src {
+        match b {
+            b'"' => dst.extend_from_slice(b"\\\""),
+            b'\\' => dst.extend_from_slice(b"\\\\"),
+            b'\n' => dst.extend_from_slice(b"\\n"),
+            b'\r' => dst.extend_from_slice(b"\\r"),
+            b'\t' => dst.extend_from_slice(b"\\t"),
+            0x08 => dst.extend_from_slice(b"\\b"),
+            0x0c => dst.extend_from_slice(b"\\f"),
+            0..=0x1f => {
+                dst.extend_from_slice(b"\\u00");
+                dst.push(HEX[(b >> 4) as usize]);
+                dst.push(HEX[(b & 0xf) as usize]);
+            }
+            _ => dst.push(b),
+        }
+    }
+    dst.push(b'"');
+}
+
+#[no_mangle]
+pub extern "C" fn diff_patch_wasm(
+    old_ptr: *const u8,
+    old_len: usize,
+    new_ptr: *const u8,
+    new_len: usize,
+    out_ptr_ptr: *mut *mut u8,
+) -> usize {
+    let old_bytes = unsafe { std::slice::from_raw_parts(old_ptr, old_len) };
+    let new_bytes = unsafe { std::slice::from_raw_parts(new_ptr, new_len) };
+
+    let sc = get_scratch();
+    let out = &mut sc.out_buf;
+    diff_bytes_to_patch(old_bytes, new_bytes, out);
+
+    unsafe {
+        *out_ptr_ptr = out.as_mut_ptr();
+    }
+    out.len()
+}
+
+#[no_mangle]
+pub extern "C" fn diff_json_case_wasm(
+    json_ptr: *const u8,
+    old_start: usize,
+    old_end: usize,
+    new_start: usize,
+    new_end: usize,
+    out_ptr_ptr: *mut *mut u8,
+) -> usize {
+    let total_end = old_end.max(new_end);
+    let json_bytes = unsafe { std::slice::from_raw_parts(json_ptr, total_end) };
+    let old_slice = &json_bytes[old_start..old_end];
+    let new_slice = &json_bytes[new_start..new_end];
+
+    let sc = get_scratch();
+    if !unescape_json_str(old_slice, &mut sc.old_raw_buf) {
+        return 0;
+    }
+    if !unescape_json_str(new_slice, &mut sc.new_raw_buf) {
+        return 0;
+    }
+
+    let old_ptr_b = sc.old_raw_buf.as_ptr();
+    let old_len_b = sc.old_raw_buf.len();
+    let new_ptr_b = sc.new_raw_buf.as_ptr();
+    let new_len_b = sc.new_raw_buf.len();
+    let old_bytes = unsafe { std::slice::from_raw_parts(old_ptr_b, old_len_b) };
+    let new_bytes = unsafe { std::slice::from_raw_parts(new_ptr_b, new_len_b) };
+
+    diff_bytes_to_patch(old_bytes, new_bytes, &mut sc.out_buf);
+    escape_json_str(&sc.out_buf, &mut sc.out_json_buf);
+
+    unsafe {
+        *out_ptr_ptr = sc.out_json_buf.as_mut_ptr();
+    }
+    sc.out_json_buf.len()
 }

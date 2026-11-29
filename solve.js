@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 const wasmBytes = readFileSync(new URL('./diff.wasm', import.meta.url));
 const wasmModule = new WebAssembly.Module(wasmBytes);
 const wasmInstance = new WebAssembly.Instance(wasmModule);
-const { memory, wasm_alloc, wasm_free, diff_patch_wasm } = wasmInstance.exports;
+const { memory, wasm_alloc, wasm_free, diff_patch_wasm, diff_json_case_wasm } = wasmInstance.exports;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -24,6 +24,24 @@ function ensureCapacity(bytesNeeded) {
   }
 }
 
+export function stageRawBytes(rawBytes) {
+  const ptr = wasm_alloc(rawBytes.length);
+  new Uint8Array(memory.buffer, ptr, rawBytes.length).set(rawBytes);
+  return ptr;
+}
+
+export function freeRawBytes(ptr, len) {
+  wasm_free(ptr, len);
+}
+
+export function runRawJsonSlice(jsonPtr, oldStart, oldEnd, newStart, newEnd) {
+  const outLen = diff_json_case_wasm(jsonPtr, oldStart, oldEnd, newStart, newEnd, outSlotPtr);
+  if (outLen === 0) return null;
+  const view = new DataView(memory.buffer);
+  const outPtr = view.getUint32(outSlotPtr, true);
+  return new Uint8Array(memory.buffer, outPtr, outLen).slice();
+}
+
 export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
@@ -39,8 +57,5 @@ export function run(input) {
 
   const view = new DataView(memory.buffer);
   const outPtr = view.getUint32(outSlotPtr, true);
-  const result = decoder.decode(new Uint8Array(memory.buffer, outPtr, outLen));
-  wasm_free(outPtr, outLen);
-
-  return result;
+  return decoder.decode(new Uint8Array(memory.buffer, outPtr, outLen));
 }
